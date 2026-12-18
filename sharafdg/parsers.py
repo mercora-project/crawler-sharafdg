@@ -20,6 +20,12 @@ from sharafdg.services.tools import (
 
 
 def _is_marketplace_hit(taxonomies: Dict[str, Any]) -> bool:
+    if "sdg_stock_status" in taxonomies:
+        try:
+            if int(taxonomies.get("sdg_stock_status") or 0) == 1:
+                return False
+        except (TypeError, ValueError):
+            pass
     try:
         if int(taxonomies.get("mktp") or 0) == 1:
             return True

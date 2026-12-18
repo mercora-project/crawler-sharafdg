@@ -110,68 +110,114 @@ def test_enrich_product_detail_from_pdp_html_3p_and_gtin_fallback():
     assert attrs["ean_or_upc"] == "5099206097827"
 
 
-def test_product_spider_1p_direct_yield_3p_pdp_and_error_fallback(monkeypatch):
+def test_1p_vs_3p_sdg_stock_status_classification():
+    hit_1p_buybox = {
+        "objectID": "10",
+        "main_sku": "S60010",
+        "post_title": "Phone With 1P Stock",
+        "permalink": "https://uae.sharafdg.com/product/1p-buybox/",
+        "price": 1000,
+        "in_stock": 1,
+        "taxonomies": {"mktp": 1, "marketplace_enabled": "Yes", "sdg_stock_status": 1},
+    }
+    d1 = parse_algolia_hit_to_product_detail(hit_1p_buybox, AE_COUNTRY)
+    assert d1["seller_name"] == "Sharaf DG"
+    assert json.loads(d1["raw_attributes_json"])["is_marketplace"] is False
+
+    hit_pure_3p = {
+        "objectID": "11",
+        "main_sku": "S60011",
+        "post_title": "Pure 3P Phone",
+        "permalink": "https://uae.sharafdg.com/product/pure-3p/",
+        "price": 1100,
+        "in_stock": 1,
+        "taxonomies": {"mktp": 1, "marketplace_enabled": "Yes", "sdg_stock_status": 0},
+    }
+    d2 = parse_algolia_hit_to_product_detail(hit_pure_3p, AE_COUNTRY)
+    assert d2["seller_name"] == "Sharaf DG Marketplace"
+    assert json.loads(d2["raw_attributes_json"])["is_marketplace"] is True
+
+
+def test_product_spider_default_pure_algolia_and_optional_3p_enrichment(monkeypatch):
     monkeypatch.setenv("SCRAPY_SETTINGS_MODULE", "sharafdg.settings")
     settings = get_project_settings()
-    crawler = Crawler(ProductSpider, settings)
-    spider = ProductSpider.from_crawler(crawler, countries="ae", save_to_redis="false")
 
     targets_by_oid = {
         "1": {"sku": "S6001", "object_id": "1", "country_code": "ae"},
         "2": {"sku": "S6002", "object_id": "2", "country_code": "ae"},
     }
-    algolia_resp = TextResponse(
-        url="https://9khjlg93j1-dsn.algolia.net/1/indexes/*/objects",
-        body=json.dumps({
-            "results": [
-                {
-                    "objectID": "1",
-                    "main_sku": "S6001",
-                    "post_title": "1P Item",
-                    "permalink": "https://uae.sharafdg.com/product/1p/",
-                    "price": 500,
-                    "in_stock": 1,
-                    "taxonomies": {"mktp": 0},
-                },
-                {
-                    "objectID": "2",
-                    "main_sku": "S6002",
-                    "post_title": "3P Item",
-                    "permalink": "https://uae.sharafdg.com/product/3p/",
-                    "price": 600,
-                    "in_stock": 1,
-                    "taxonomies": {"mktp": 1},
-                },
-            ]
-        }),
-        encoding="utf-8",
-        request=spider._build_objects_batch_request(list(targets_by_oid.values())),
-    )
+    resp_body = json.dumps({
+        "results": [
+            {
+                "objectID": "1",
+                "main_sku": "S6001",
+                "post_title": "1P Item",
+                "permalink": "https://uae.sharafdg.com/product/1p/",
+                "price": 500,
+                "in_stock": 1,
+                "taxonomies": {"mktp": 0, "sdg_stock_status": 1},
+            },
+            {
+                "objectID": "2",
+                "main_sku": "S6002",
+                "post_title": "3P Item",
+                "permalink": "https://uae.sharafdg.com/product/3p/",
+                "price": 600,
+                "in_stock": 1,
+                "taxonomies": {"mktp": 1, "sdg_stock_status": 0},
+            },
+        ]
+    })
 
-    outputs = list(spider.parse_algolia_objects(algolia_resp))
+    # 1. Default (enrich_3p_pdp=False): emits both directly from Algolia, zero HTML requests
+    crawler_default = Crawler(ProductSpider, settings)
+    spider_default = ProductSpider.from_crawler(crawler_default, countries="ae", save_to_redis="false")
+    assert spider_default.enrich_3p_pdp is False
+    algolia_resp_default = TextResponse(
+        url="https://9khjlg93j1-dsn.algolia.net/1/indexes/*/objects",
+        body=resp_body,
+        encoding="utf-8",
+        request=spider_default._build_objects_batch_request(list(targets_by_oid.values())),
+    )
+    out_default = list(spider_default.parse_algolia_objects(algolia_resp_default))
+    assert len(out_default) == 2
+    assert all(isinstance(x, ProductDetailItem) for x in out_default)
+    assert out_default[0].seller_name == "Sharaf DG"
+    assert out_default[1].seller_name == "Sharaf DG Marketplace"
+
+    # 2. Opt-in (enrich_3p_pdp=true): schedules dont_retry=True PDP request for 3P and falls back on 403
+    crawler_opt = Crawler(ProductSpider, settings)
+    spider_opt = ProductSpider.from_crawler(crawler_opt, countries="ae", save_to_redis="false", enrich_3p_pdp="true")
+    assert spider_opt.enrich_3p_pdp is True
+    algolia_resp_opt = TextResponse(
+        url="https://9khjlg93j1-dsn.algolia.net/1/indexes/*/objects",
+        body=resp_body,
+        encoding="utf-8",
+        request=spider_opt._build_objects_batch_request(list(targets_by_oid.values())),
+    )
+    outputs = list(spider_opt.parse_algolia_objects(algolia_resp_opt))
     assert len(outputs) == 2
     assert isinstance(outputs[0], ProductDetailItem)
-    assert outputs[0].sku == "S6001"
-    assert outputs[0].seller_name == "Sharaf DG"
 
-    # 3P item yields a Scrapy Request to the PDP HTML
     pdp_req = outputs[1]
     assert pdp_req.url == "https://uae.sharafdg.com/product/3p/"
+    assert pdp_req.meta["dont_retry"] is True
+    assert pdp_req.meta["handle_httpstatus_list"] == [403, 429, 503]
 
-    # Fallback on PDP failure still emits ProductDetailItem
+    # HTTP 403 response in parse_pdp_html falls back cleanly to Algolia item
+    resp_403 = HtmlResponse(url=pdp_req.url, status=403, body=b"Access denied", request=pdp_req)
+    fallback_403 = list(spider_opt.parse_pdp_html(resp_403))
+    assert len(fallback_403) == 1
+    assert isinstance(fallback_403[0], ProductDetailItem)
+    assert fallback_403[0].sku == "S6002"
+    assert fallback_403[0].seller_name == "Sharaf DG Marketplace"
+
+    # Error callback fallback also emits ProductDetailItem
     failure = Failure(RuntimeError("Timeout"), type(RuntimeError("Timeout")))
     failure.request = pdp_req
-    fallback_items = list(spider.handle_pdp_error(failure))
+    fallback_items = list(spider_opt.handle_pdp_error(failure))
     assert len(fallback_items) == 1
-    assert isinstance(fallback_items[0], ProductDetailItem)
     assert fallback_items[0].sku == "S6002"
-    assert fallback_items[0].seller_name == "Sharaf DG Marketplace"
-
-    # Non-200 response in parse_pdp_html also falls back cleanly
-    resp_503 = HtmlResponse(url=pdp_req.url, status=503, body=b"Blocked", request=pdp_req)
-    fallback_503 = list(spider.parse_pdp_html(resp_503))
-    assert len(fallback_503) == 1
-    assert fallback_503[0].sku == "S6002"
 
 
 def test_product_spider_daemon_idle_reset_and_48h_exit(monkeypatch):

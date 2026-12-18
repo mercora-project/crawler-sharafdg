@@ -26,7 +26,6 @@ def build_document_headers(referer: Optional[str] = None) -> Dict[str, str]:
     headers = {
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
         "Accept-Language": "en-AE,en-US;q=0.9,en;q=0.8",
-        "Cache-Control": "max-age=0",
         "Upgrade-Insecure-Requests": "1",
         "Sec-Fetch-Dest": "document",
         "Sec-Fetch-Mode": "navigate",
@@ -36,6 +35,8 @@ def build_document_headers(referer: Optional[str] = None) -> Dict[str, str]:
     }
     if referer:
         headers["Referer"] = referer
+    else:
+        headers["Cache-Control"] = "max-age=0"
     return headers
 
 
@@ -66,7 +67,7 @@ class CurlCffiDownloaderMiddleware:
     def __init__(
         self,
         impersonate: str = "chrome",
-        timeout: int = 20,
+        timeout: int = 30,
         proxy_template: Optional[str] = None,
         rotate_every: int = 15,
         warmup_enabled: bool = True,
@@ -80,6 +81,7 @@ class CurlCffiDownloaderMiddleware:
         self.warmup_url = warmup_url
 
         self.session: Optional[AsyncSession] = None
+        self.algolia_session: Optional[AsyncSession] = None
         self.session_id = self._new_session_id()
         self.request_count = 0
         self._force_rotate = False
@@ -89,7 +91,7 @@ class CurlCffiDownloaderMiddleware:
     def from_crawler(cls, crawler):
         settings = crawler.settings
         impersonate = settings.get("CURL_CFFI_IMPERSONATE", "chrome")
-        timeout = settings.getint("DOWNLOAD_TIMEOUT", 20)
+        timeout = settings.getint("DOWNLOAD_TIMEOUT", 30)
         proxy_env_var = settings.get("PROXY_ENV_VAR", "MERCORA_PROXY_AE")
         proxy_template = os.environ.get(proxy_env_var) or settings.get("CURL_CFFI_PROXY")
         rotate_every = settings.getint("PROXY_ROTATE_EVERY", 15)
@@ -111,6 +113,9 @@ class CurlCffiDownloaderMiddleware:
     def _new_session_id() -> str:
         return uuid.uuid4().hex[:12]
 
+    def _has_rotating_proxy(self) -> bool:
+        return "{session_id}" in (self.proxy_template or "")
+
     def _resolve_proxy(self, override_template: Optional[str] = None) -> Optional[str]:
         template = override_template or self.proxy_template
         if not template:
@@ -121,27 +126,27 @@ class CurlCffiDownloaderMiddleware:
 
     @staticmethod
     def _seed_store_cookies(session: AsyncSession) -> None:
-        # Override or extend with store-specific locale/currency cookies if needed
         _ = session
 
     async def _close_session(self) -> None:
-        if self.session is not None:
-            try:
-                await self.session.close()
-            except Exception:
-                pass
-            self.session = None
+        for sess_attr in ("session", "algolia_session"):
+            sess = getattr(self, sess_attr, None)
+            if sess is not None:
+                try:
+                    await sess.close()
+                except Exception:
+                    pass
+                setattr(self, sess_attr, None)
 
     @staticmethod
     def _is_algolia_request(request) -> bool:
         return bool(request.meta.get("is_algolia")) or "algolia.net" in (request.url or "").lower()
 
-    async def _create_and_warmup_session(self, proxy: Optional[str], skip_warmup: bool = False) -> AsyncSession:
+    async def _create_and_warmup_session(self, proxy: Optional[str]) -> AsyncSession:
         session = AsyncSession(impersonate=self.impersonate)
         self._seed_store_cookies(session)
-        self._warmed_up = False
 
-        if not skip_warmup and self.warmup_enabled and self.warmup_url:
+        if self.warmup_enabled and self.warmup_url:
             proxies = {"http": proxy, "https": proxy} if proxy else None
             try:
                 await session.request(
@@ -150,10 +155,9 @@ class CurlCffiDownloaderMiddleware:
                     headers=build_document_headers(referer=None),
                     impersonate=self.impersonate,
                     proxies=proxies,
-                    timeout=self.timeout,
+                    timeout=min(self.timeout, 8),
                     allow_redirects=True,
                 )
-                self._warmed_up = True
             except Exception as exc:
                 logger.warning("Session warmup failed for %s: %s", self.warmup_url, exc)
 
@@ -173,7 +177,8 @@ class CurlCffiDownloaderMiddleware:
         elif request.meta.get("is_ajax"):
             headers = build_ajax_headers(referer=request.meta.get("referer") or "https://uae.sharafdg.com/")
         else:
-            headers = build_document_headers(referer=request.meta.get("referer"))
+            referer = request.meta.get("referer") or "https://uae.sharafdg.com/"
+            headers = build_document_headers(referer=referer)
 
         extra = request.meta.get("extra_headers")
         if isinstance(extra, dict):
@@ -188,39 +193,33 @@ class CurlCffiDownloaderMiddleware:
     async def process_request(self, request):
         is_algolia = self._is_algolia_request(request)
         async with self._lock:
-            if (
-                self._force_rotate
-                or request.meta.get("rotate_session")
-                or (self.rotate_every > 0 and self.request_count >= self.rotate_every)
-            ):
-                await self._close_session()
-                self.session_id = self._new_session_id()
-                self.request_count = 0
-                self._force_rotate = False
-                self._warmed_up = False
-
             proxy = self._resolve_proxy(request.meta.get("proxy"))
-            if self.session is None:
-                session = await self._create_and_warmup_session(proxy, skip_warmup=is_algolia)
+            if is_algolia:
+                if self.algolia_session is None:
+                    self.algolia_session = AsyncSession(impersonate=self.impersonate)
+                session = self.algolia_session
             else:
-                session = self.session
-                if not is_algolia and not getattr(self, "_warmed_up", False) and self.warmup_enabled and self.warmup_url:
-                    proxies = {"http": proxy, "https": proxy} if proxy else None
-                    try:
-                        await session.request(
-                            method="GET",
-                            url=self.warmup_url,
-                            headers=build_document_headers(referer=None),
-                            impersonate=self.impersonate,
-                            proxies=proxies,
-                            timeout=self.timeout,
-                            allow_redirects=True,
-                        )
-                        self._warmed_up = True
-                    except Exception as exc:
-                        logger.warning("Session warmup failed for %s: %s", self.warmup_url, exc)
+                if (
+                    self._force_rotate
+                    or request.meta.get("rotate_session")
+                    or (self._has_rotating_proxy() and self.rotate_every > 0 and self.request_count >= self.rotate_every)
+                ):
+                    if self.session is not None:
+                        try:
+                            await self.session.close()
+                        except Exception:
+                            pass
+                        self.session = None
+                    self.session_id = self._new_session_id()
+                    self.request_count = 0
+                    self._force_rotate = False
 
-            self.request_count += 1
+                if self.session is None:
+                    session = await self._create_and_warmup_session(proxy)
+                else:
+                    session = self.session
+
+                self.request_count += 1
 
         headers = self._build_request_headers(request)
         proxies = {"http": proxy, "https": proxy} if proxy else None
@@ -239,9 +238,10 @@ class CurlCffiDownloaderMiddleware:
             )
         except Exception as exc:
             logger.warning("CurlCffi request failed for %s: %s", request.url, exc)
-            async with self._lock:
-                if self.session is session:
-                    self._force_rotate = True
+            if not is_algolia and self._has_rotating_proxy():
+                async with self._lock:
+                    if self.session is session:
+                        self._force_rotate = True
             raise IOError(f"CurlCffi request error for {request.url}: {exc}") from exc
 
         final_url = str(res.url or request.url)
@@ -250,15 +250,13 @@ class CurlCffiDownloaderMiddleware:
 
         if is_algolia:
             if status in ROTATE_STATUS_CODES:
-                logger.warning("Algolia status %d for %s; scheduling session rotation", status, final_url)
+                logger.warning("Algolia status %d for %s", status, final_url)
+        elif is_store_blocked(body_text, status):
+            logger.warning("Sharaf DG block/CAPTCHA detected for %s (status=%d)", final_url, status)
+            if self._has_rotating_proxy() and not request.meta.get("dont_retry"):
                 async with self._lock:
                     if self.session is session:
                         self._force_rotate = True
-        elif is_store_blocked(body_text, status):
-            logger.warning("Sharaf DG block/CAPTCHA detected for %s (status=%d); scheduling session rotation", final_url, status)
-            async with self._lock:
-                if self.session is session:
-                    self._force_rotate = True
             if status == 200:
                 status = 503
 

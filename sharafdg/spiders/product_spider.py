@@ -40,6 +40,7 @@ class ProductSpider(scrapy.Spider):
         save_to_redis: Optional[str] = None,
         push_to_backend_queue: Optional[str] = None,
         daemon: Optional[str] = None,
+        enrich_3p_pdp: Optional[str] = None,
         *args,
         **kwargs,
     ):
@@ -70,6 +71,7 @@ class ProductSpider(scrapy.Spider):
         self.save_to_redis = _parse_bool(save_to_redis)
         self.push_to_backend_queue = _parse_bool(push_to_backend_queue)
         self._daemon_arg = _parse_bool(daemon)
+        self._enrich_3p_pdp_arg = _parse_bool(enrich_3p_pdp)
 
         self.store_name = "sharafdg"
         self.algolia_app_id = "9KHJLG93J1"
@@ -79,6 +81,7 @@ class ProductSpider(scrapy.Spider):
 
         self.direct_mode = bool(self.skus_list or self.urls_list)
         self.idle_timeout = 0.0
+        self.enrich_3p_pdp = False
         self.daemon_mode = False
         self.daemon_max_runtime = 172800.0
         self.daemon_poll_interval = 2.0
@@ -122,6 +125,11 @@ class ProductSpider(scrapy.Spider):
         self.algolia_index_name = settings.get("ALGOLIA_INDEX_NAME", "products_index")
         self.algolia_host = settings.get("ALGOLIA_HOST", "9khjlg93j1-dsn.algolia.net")
 
+        self.enrich_3p_pdp = (
+            self._enrich_3p_pdp_arg
+            if self._enrich_3p_pdp_arg is not None
+            else settings.getbool("ENRICH_3P_PDP_HTML", False)
+        )
         self.idle_timeout = (
             self._idle_timeout_arg
             if self._idle_timeout_arg is not None
@@ -234,7 +242,12 @@ class ProductSpider(scrapy.Spider):
             callback=self.parse_pdp_html,
             errback=self.handle_pdp_error,
             dont_filter=True,
-            meta={"base_detail": base_detail},
+            meta={
+                "base_detail": base_detail,
+                "referer": "https://uae.sharafdg.com/",
+                "dont_retry": True,
+                "handle_httpstatus_list": [403, 429, 503],
+            },
         )
 
     def _schedule_batch_requests(self, targets: List[Dict[str, Any]]) -> List[scrapy.Request]:
@@ -384,7 +397,7 @@ class ProductSpider(scrapy.Spider):
         except Exception:
             attrs = {}
 
-        if attrs.get("is_marketplace") and base_detail.get("url"):
+        if self.enrich_3p_pdp and attrs.get("is_marketplace") and base_detail.get("url"):
             yield self._build_pdp_html_request(base_detail)
         else:
             yield ProductDetailItem(**base_detail)
