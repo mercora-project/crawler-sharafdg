@@ -6,6 +6,7 @@ from urllib.parse import urlencode
 import scrapy
 from scrapy import signals
 from scrapy.exceptions import DontCloseSpider
+from scrapy.spidermiddlewares.httperror import HttpError
 
 from sharafdg.items import ProductDetailItem
 from sharafdg.parsers import enrich_product_detail_from_pdp_html, parse_algolia_hit_to_product_detail
@@ -454,4 +455,13 @@ class ProductSpider(scrapy.Spider):
         yield ProductDetailItem(**base_detail)
 
     def handle_request_error(self, failure):
+        if failure.check(HttpError):
+            response = failure.value.response
+            self.logger.error(
+                "Request failed (status=%s, url=%s): %s",
+                response.status,
+                response.url,
+                failure.value,
+            )
+            return
         self.logger.error("Request failed (%s): %s", failure.request.url, failure.value)

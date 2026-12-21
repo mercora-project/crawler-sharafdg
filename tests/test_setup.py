@@ -1,8 +1,21 @@
+import asyncio
+import json
+import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 from scrapy.crawler import Crawler
+from scrapy.http import Request, TextResponse
+from scrapy.spidermiddlewares.httperror import HttpError
 from scrapy.utils.project import get_project_settings
+from twisted.python.failure import Failure
 
 from sharafdg.items import DiscoveredUrlItem, ProductDetailItem
+from sharafdg.middlewares import (
+    CurlCffiDownloaderMiddleware,
+    LARGE_BODY_SKIP_BYTES,
+    compute_retry_backoff,
+    is_store_blocked,
+)
 from sharafdg.pipelines import RedisIngestionPipeline
 from sharafdg.services.contracts import ProductDetail, ScrapedListingRecord, get_store_id
 from sharafdg.services.redis_service import RedisService
@@ -98,3 +111,179 @@ def test_redis_service_keys_and_start_job():
 
     mock_client.lpop.return_value = '["ae"]'
     assert svc.pop_start_job("sharafdg") == {"countries": ["ae"]}
+
+
+def test_is_store_blocked_skips_json_and_large_bodies():
+    json_payload = json.dumps({"title": "Access Denied: Just a moment"}).encode("utf-8")
+    assert is_store_blocked(json_payload, status=200, headers={"Content-Type": "application/json; charset=utf-8"}) is False
+
+    xml_payload = b"<url><loc>https://uae.sharafdg.com/access-denied-123.html</loc></url><!-- Just a moment... -->"
+    assert is_store_blocked(xml_payload, status=200, headers={"Content-Type": "application/xml"}) is False
+
+    large_html = ("<html><body>Access Denied " + ("x" * LARGE_BODY_SKIP_BYTES) + "</body></html>").encode("utf-8")
+    assert is_store_blocked(large_html, status=200, headers={"Content-Type": "text/html"}) is False
+
+    small_cf_html = b"<html><title>Just a moment...</title></html>"
+    assert is_store_blocked(small_cf_html, status=200, headers={"Content-Type": "text/html"}) is True
+    assert is_store_blocked(b"{}", status=403, headers={"Content-Type": "application/json"}) is True
+    assert is_store_blocked(json_payload, status=200, headers={"Content-Type": "application/json", "cf-mitigated": "challenge"}) is True
+
+
+def test_compute_retry_backoff_and_clamping():
+    d0 = compute_retry_backoff(0, base_delay=2.0, max_delay=30.0, jitter=0.5)
+    d1 = compute_retry_backoff(1, base_delay=2.0, max_delay=30.0, jitter=0.5)
+    d2 = compute_retry_backoff(2, base_delay=2.0, max_delay=30.0, jitter=0.5)
+    d_max = compute_retry_backoff(5, base_delay=2.0, max_delay=30.0, jitter=0.5)
+    assert d0 == 2.5
+    assert d1 == 4.5
+    assert d2 == 8.5
+    assert d_max == 30.0
+
+    assert compute_retry_backoff(0, retry_after="12", base_delay=2.0, max_delay=30.0) == 12.0
+    assert compute_retry_backoff(0, retry_after="120", base_delay=2.0, max_delay=30.0) == 30.0
+
+
+def test_product_spider_errback_logs_http_status(caplog):
+    spider = ProductSpider(skus="SKU123", save_to_redis="false")
+    resp = TextResponse(
+        url="https://uae.sharafdg.com/product/SKU123/",
+        status=429,
+        body="Too Many Requests",
+        encoding="utf-8",
+    )
+    failure = Failure(HttpError(resp, "Ignoring non-200 response"))
+    with caplog.at_level("ERROR"):
+        spider.handle_request_error(failure)
+    assert "status=429" in caplog.text
+    assert "SKU123" in caplog.text
+
+
+def test_middleware_retries_status_zero_and_empty_200(monkeypatch):
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+
+    class FakeSession:
+        def __init__(self, status_code, content):
+            self._status_code = status_code
+            self._content = content
+
+        async def request(self, **kwargs):
+            return SimpleNamespace(
+                url=kwargs["url"],
+                status_code=self._status_code,
+                content=self._content,
+                headers={"Content-Type": "application/json"},
+            )
+
+        async def close(self):
+            pass
+
+    mw = CurlCffiDownloaderMiddleware(
+        warmup_enabled=False,
+        proxy_template="http://user-{session_id}:pass@proxy:8080",
+        retry_backoff_base=2.0,
+        retry_backoff_max=30.0,
+    )
+    mw.session = FakeSession(status_code=0, content=b"")
+    req = Request(url="https://uae.sharafdg.com/product/SKU123/")
+    resp_zero = asyncio.run(mw.process_request(req))
+    assert resp_zero.status == 503
+    assert mw._force_rotate is True
+    assert len(sleeps) == 1 and sleeps[0] >= 2.0
+
+    mw._force_rotate = False
+    mw.session = FakeSession(status_code=200, content=b"   ")
+    resp_empty = asyncio.run(mw.process_request(req))
+    assert resp_empty.status == 503
+    assert mw._force_rotate is True
+    assert len(sleeps) == 2 and sleeps[1] >= 2.0
+
+
+def test_middleware_enforces_download_delay():
+    mw = CurlCffiDownloaderMiddleware(
+        warmup_enabled=False,
+        download_delay=0.05,
+        randomize_download_delay=False,
+    )
+
+    async def run_three():
+        t0 = time.monotonic()
+        await mw._wait_download_delay()
+        await mw._wait_download_delay()
+        await mw._wait_download_delay()
+        return time.monotonic() - t0
+
+    elapsed = asyncio.run(run_three())
+    assert elapsed >= 0.09
+
+
+def test_middleware_refcounted_rotation_never_closes_inflight_session(monkeypatch):
+    events = []
+    created_sessions = []
+
+    class SlowFakeSession:
+        def __init__(self, idx):
+            self.idx = idx
+            self.closed = False
+            self.in_flight = 0
+
+        async def request(self, **kwargs):
+            if self.closed:
+                raise RuntimeError("Session is closed, cannot send request.")
+            self.in_flight += 1
+            events.append(("start", self.idx))
+            try:
+                await asyncio.sleep(0.05 if self.idx == 1 else 0.01)
+                if self.closed:
+                    raise RuntimeError("Session is closed, cannot send request.")
+                return SimpleNamespace(
+                    url=kwargs["url"],
+                    status_code=200,
+                    content=b'{"ok": true}',
+                    headers={"Content-Type": "application/json"},
+                )
+            finally:
+                self.in_flight -= 1
+                events.append(("end", self.idx))
+
+        async def close(self):
+            assert self.in_flight == 0, f"Session {self.idx} closed with {self.in_flight} in-flight request(s)!"
+            self.closed = True
+            events.append(("close", self.idx))
+
+    async def fake_create_and_warmup(proxy):
+        s = SlowFakeSession(len(created_sessions) + 1)
+        created_sessions.append(s)
+        return s
+
+    mw = CurlCffiDownloaderMiddleware(
+        warmup_enabled=False,
+        proxy_template="http://user-{session_id}:pass@proxy:8080",
+        rotate_every=1,
+        download_delay=0.0,
+    )
+    monkeypatch.setattr(mw, "_create_and_warmup_session", fake_create_and_warmup)
+
+    async def run_concurrent():
+        req1 = Request(url="https://uae.sharafdg.com/product/1/")
+        req2 = Request(url="https://uae.sharafdg.com/product/2/")
+        req3 = Request(url="https://uae.sharafdg.com/product/3/")
+        res1, res2, res3 = await asyncio.gather(
+            mw.process_request(req1),
+            mw.process_request(req2),
+            mw.process_request(req3),
+        )
+        await mw.spider_closed()
+        return res1, res2, res3
+
+    res1, res2, res3 = asyncio.run(run_concurrent())
+    assert [res1.status, res2.status, res3.status] == [200, 200, 200]
+    assert len(created_sessions) == 3
+    assert all(s.closed for s in created_sessions)
+    # Session 1 must finish its request BEFORE being closed
+    assert events.index(("end", 1)) < events.index(("close", 1))
+    assert events.index(("start", 2)) < events.index(("end", 1))
