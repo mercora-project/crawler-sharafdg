@@ -242,3 +242,80 @@ def test_product_spider_daemon_idle_reset_and_48h_exit(monkeypatch):
 
     spider.started_at = time.monotonic() - spider.daemon_max_runtime - 1.0
     spider.spider_idle(spider)
+
+
+def test_sharafdg_audit_fixes_brand_price_model_and_fuzzy_sku(monkeypatch):
+    from sharafdg.parsers import parse_algolia_hit_to_discovered, parse_algolia_hit_to_product_detail
+
+    hit = {
+        "objectID": "99",
+        "main_sku": "S9999",
+        "post_title": "Sony WH-1000XM5 Headphones",
+        "permalink": "https://uae.sharafdg.com/product/sony-wh-1000xm5/",
+        "price": 0,
+        "regular_price": -10,
+        "sale_price": 0,
+        "model_number": "Generic",
+        "in_stock": 1,
+        "taxonomies": {"product_brand": ["Generic"], "mktp": 0, "sdg_stock_status": 1},
+    }
+    disc = parse_algolia_hit_to_discovered(hit, country=AE_COUNTRY, category={"id": "c1", "name": "Audio"})
+    assert disc["brand"] is None
+    assert disc["price"] is None
+    assert disc["sale_price"] is None
+
+    detail = parse_algolia_hit_to_product_detail(hit, country=AE_COUNTRY)
+    assert detail["brand"] is None
+    assert detail["current_price"] is None
+    assert detail["original_price"] is None
+    assert detail["model_number"] == "WH-1000XM5"
+
+    monkeypatch.setenv("SCRAPY_SETTINGS_MODULE", "sharafdg.settings")
+    settings = get_project_settings()
+    crawler = Crawler(ProductSpider, settings)
+    spider = ProductSpider.from_crawler(crawler, countries="ae", save_to_redis="false")
+
+    # Non-matching SKU hit must not fall back to hits[0]
+    req = spider._build_sku_lookup_request("EXPECTED_SKU")
+    resp = TextResponse(
+        url=req.url,
+        body=json.dumps({"results": [{"hits": [{"objectID": "1", "main_sku": "WRONG_SKU", "post_title": "Wrong Item", "price": 100}]}]}),
+        encoding="utf-8",
+        request=req,
+    )
+    assert list(spider.parse_algolia_sku_query(resp)) == []
+
+    # Empty title and URL-as-SKU must be skipped
+    assert list(spider._emit_or_enrich_hit({"main_sku": "S1", "post_title": ""}, {"country_code": "ae"})) == []
+    assert list(spider._emit_or_enrich_hit({"main_sku": "https://uae.sharafdg.com/product/x/", "post_title": "Item"}, {"country_code": "ae"})) == []
+
+
+def test_handle_pdp_error_drops_invalid_and_yields_valid(monkeypatch):
+    monkeypatch.setenv("SCRAPY_SETTINGS_MODULE", "sharafdg.settings")
+    settings = get_project_settings()
+    crawler = Crawler(ProductSpider, settings)
+    spider = ProductSpider.from_crawler(crawler, countries="ae", save_to_redis="false")
+
+    # Invalid URL-as-SKU base_detail must be dropped
+    req_url_sku = spider._build_pdp_html_request({"sku": "https://uae.sharafdg.com/product/x/", "title": "Item", "url": "https://uae.sharafdg.com/product/x/"})
+    fail_url_sku = Failure(RuntimeError("Timeout"), type(RuntimeError("Timeout")))
+    fail_url_sku.request = req_url_sku
+    assert list(spider.handle_pdp_error(fail_url_sku)) == []
+
+    # Invalid empty-title base_detail must be dropped
+    req_empty_title = spider._build_pdp_html_request({"sku": "S1234", "title": "", "url": "https://uae.sharafdg.com/product/x/"})
+    fail_empty_title = Failure(RuntimeError("Timeout"), type(RuntimeError("Timeout")))
+    fail_empty_title.request = req_empty_title
+    assert list(spider.handle_pdp_error(fail_empty_title)) == []
+
+    # Valid Algolia-backed base_detail must still be yielded on error
+    valid_detail = parse_algolia_hit_to_product_detail(
+        {"main_sku": "S5555", "post_title": "Valid Item", "price": 199, "in_stock": 1, "permalink": "https://uae.sharafdg.com/product/valid/"},
+        country=AE_COUNTRY,
+    )
+    req_valid = spider._build_pdp_html_request(valid_detail)
+    fail_valid = Failure(RuntimeError("Timeout"), type(RuntimeError("Timeout")))
+    fail_valid.request = req_valid
+    out = list(spider.handle_pdp_error(fail_valid))
+    assert len(out) == 1
+    assert out[0].sku == "S5555"

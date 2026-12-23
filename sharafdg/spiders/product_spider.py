@@ -385,6 +385,13 @@ class ProductSpider(scrapy.Spider):
             time.sleep(self.daemon_poll_interval)
         raise DontCloseSpider
 
+    @staticmethod
+    def _is_valid_detail(detail: Dict[str, Any]) -> bool:
+        if not detail.get("title"):
+            return False
+        sku_str = str(detail.get("sku") or "").strip()
+        return bool(sku_str) and not sku_str.lower().startswith(("http://", "https://"))
+
     def _emit_or_enrich_hit(self, hit: Dict[str, Any], target: Dict[str, Any]):
         c_code = target.get("country_code", self.default_country.get("code", "ae"))
         country = self.target_countries.get(c_code, self.default_country)
@@ -393,6 +400,14 @@ class ProductSpider(scrapy.Spider):
             category = {"id": target.get("category_id", ""), "name": target.get("category_name", "")}
 
         base_detail = parse_algolia_hit_to_product_detail(hit, country=country, category=category)
+        if not self._is_valid_detail(base_detail):
+            self.logger.warning(
+                "Skipping Algolia hit with invalid title/SKU (sku=%r, title=%r)",
+                base_detail.get("sku"),
+                base_detail.get("title"),
+            )
+            return
+
         try:
             attrs = json.loads(base_detail.get("raw_attributes_json") or "{}")
         except Exception:
@@ -435,22 +450,40 @@ class ProductSpider(scrapy.Spider):
 
         exact = next(
             (h for h in hits if str(h.get("main_sku") or "") == sku or str(h.get("sku") or "") == sku),
-            hits[0],
+            None,
         )
+        if exact is None:
+            self.logger.warning("Algolia query for SKU %s returned %d non-matching hit(s); skipping", sku, len(hits))
+            return
         yield from self._emit_or_enrich_hit(exact, target)
 
     def parse_pdp_html(self, response):
         base_detail = response.meta["base_detail"]
         if response.status != 200:
             self.logger.warning("Non-200 (%d) for 3P PDP %s; falling back to Algolia data", response.status, response.url)
-            yield ProductDetailItem(**base_detail)
+            if self._is_valid_detail(base_detail):
+                yield ProductDetailItem(**base_detail)
             return
 
         enriched = enrich_product_detail_from_pdp_html(response.text, base_detail)
+        if not self._is_valid_detail(enriched):
+            self.logger.warning(
+                "Skipping 3P PDP with invalid title/SKU (sku=%r, url=%s)",
+                enriched.get("sku"),
+                response.url,
+            )
+            return
         yield ProductDetailItem(**enriched)
 
     def handle_pdp_error(self, failure):
         base_detail = failure.request.meta["base_detail"]
+        if not self._is_valid_detail(base_detail):
+            self.logger.warning(
+                "3P PDP fetch failed for invalid target (sku=%r, url=%s); dropping",
+                base_detail.get("sku"),
+                failure.request.url,
+            )
+            return
         self.logger.warning("3P PDP fetch failed for %s (%s); falling back to Algolia data", base_detail.get("sku"), failure.value)
         yield ProductDetailItem(**base_detail)
 

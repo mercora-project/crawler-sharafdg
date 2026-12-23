@@ -19,6 +19,16 @@ from sharafdg.services.tools import (
 )
 
 
+IGNORED_BRAND_VALUES = {"generic", "unbranded", "no brand", "oem", "unknown", "other", "n/a", "none"}
+
+
+def _parse_positive_price(value: Any) -> Optional[float]:
+    parsed = parse_price(value)
+    if parsed is None or parsed <= 0:
+        return None
+    return parsed
+
+
 def _is_marketplace_hit(taxonomies: Dict[str, Any]) -> bool:
     if "sdg_stock_status" in taxonomies:
         try:
@@ -43,7 +53,10 @@ def _extract_brand(taxonomies: Dict[str, Any]) -> Optional[str]:
         raw_brand = brands
     if not raw_brand and isinstance(taxonomies.get("attr"), dict):
         raw_brand = taxonomies["attr"].get("Brand")
-    return normalize_brand(raw_brand)
+    cleaned = normalize_brand(raw_brand)
+    if cleaned and cleaned.lower() in IGNORED_BRAND_VALUES:
+        return None
+    return cleaned
 
 
 def _extract_breadcrumbs(taxonomies: Dict[str, Any]) -> List[str]:
@@ -159,8 +172,8 @@ def parse_algolia_hit_to_discovered(
     title = clean_title(hit.get("post_title") or "")
     brand = _extract_brand(taxonomies)
 
-    active_price = parse_price(hit.get("sale_price")) or parse_price(hit.get("price"))
-    reg_price = parse_price(hit.get("regular_price"))
+    active_price = _parse_positive_price(hit.get("sale_price")) or _parse_positive_price(hit.get("price"))
+    reg_price = _parse_positive_price(hit.get("regular_price"))
     if active_price is not None:
         list_price = reg_price if (reg_price is not None and reg_price > active_price) else active_price
     else:
@@ -208,11 +221,23 @@ def parse_algolia_hit_to_product_detail(
     specs_dict = normalize_specs(raw_specs)
 
     raw_model = str(hit.get("model_number") or "").strip()
-    model_number = raw_model if raw_model else extract_model_and_mpn(title, specs_dict, brand=brand)
+    model_number = None
+    if raw_model:
+        model_lower = raw_model.lower()
+        brand_lower = brand.lower() if brand else ""
+        if (
+            len(raw_model) >= 3
+            and model_lower not in IGNORED_BRAND_VALUES
+            and (not brand_lower or model_lower != brand_lower)
+            and any(ch.isdigit() for ch in raw_model)
+        ):
+            model_number = raw_model
+    if not model_number:
+        model_number = extract_model_and_mpn(title, specs_dict, brand=brand)
     gtin = _extract_gtin(taxonomies)
 
-    current_price = parse_price(hit.get("sale_price")) or parse_price(hit.get("price"))
-    reg_price = parse_price(hit.get("regular_price"))
+    current_price = _parse_positive_price(hit.get("sale_price")) or _parse_positive_price(hit.get("price"))
+    reg_price = _parse_positive_price(hit.get("regular_price"))
     if current_price is not None:
         original_price = reg_price if (reg_price is not None and reg_price > current_price) else current_price
     else:
