@@ -319,3 +319,27 @@ def test_handle_pdp_error_drops_invalid_and_yields_valid(monkeypatch):
     out = list(spider.handle_pdp_error(fail_valid))
     assert len(out) == 1
     assert out[0].sku == "S5555"
+
+
+def test_sharafdg_refresh_bypass_and_country_scoped_seen_keys(monkeypatch):
+    monkeypatch.setenv("SCRAPY_SETTINGS_MODULE", "sharafdg.settings")
+    settings = get_project_settings()
+    crawler = Crawler(ProductSpider, settings)
+    spider = ProductSpider.from_crawler(crawler, countries="all", save_to_redis="false")
+    assert "ae" in spider.target_countries
+
+    mock_svc = MagicMock()
+    spider.redis_service = mock_svc
+    spider.seen_keys = {("ae", "S5555")}
+    mock_svc.is_crawled.return_value = True
+    mock_svc.pop_crawl_targets.side_effect = [
+        [
+            {"sku": "S5555", "country_code": "ae"},
+            {"sku": "S5555", "country_code": "ae", "job_type": "refresh"},
+        ],
+        [],
+    ]
+    batch = spider._pop_redis_batch()
+    assert [(b["country_code"], b["sku"], b.get("job_type")) for b in batch] == [
+        ("ae", "S5555", "refresh"),
+    ]
