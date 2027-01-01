@@ -99,6 +99,8 @@ def is_store_blocked(
     headers: Optional[Dict] = None,
     content_type: Optional[str] = None,
 ) -> bool:
+    if status in (404, 410):
+        return False
     if status in ROTATE_STATUS_CODES:
         return True
 

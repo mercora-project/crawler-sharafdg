@@ -202,7 +202,7 @@ def test_product_spider_default_pure_algolia_and_optional_3p_enrichment(monkeypa
     pdp_req = outputs[1]
     assert pdp_req.url == "https://uae.sharafdg.com/product/3p/"
     assert pdp_req.meta["dont_retry"] is True
-    assert pdp_req.meta["handle_httpstatus_list"] == [403, 429, 503]
+    assert pdp_req.meta["handle_httpstatus_list"] == [403, 404, 410, 429, 503]
 
     # HTTP 403 response in parse_pdp_html falls back cleanly to Algolia item
     resp_403 = HtmlResponse(url=pdp_req.url, status=403, body=b"Access denied", request=pdp_req)

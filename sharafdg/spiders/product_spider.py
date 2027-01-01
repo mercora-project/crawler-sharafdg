@@ -1,6 +1,7 @@
 import json
 import logging
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlencode
 import scrapy
@@ -229,6 +230,7 @@ class ProductSpider(scrapy.Spider):
         body = json.dumps({
             "requests": [{"indexName": self.algolia_index_name, "params": params}]
         })
+        is_refresh = str((target or {}).get("job_type") or "").strip().lower() == "refresh"
         return scrapy.Request(
             url=f"https://{self.algolia_host}/1/indexes/*/queries",
             method="POST",
@@ -240,11 +242,14 @@ class ProductSpider(scrapy.Spider):
                 "is_algolia": True,
                 "extra_headers": self._algolia_headers(),
                 "sku": sku,
+                "is_refresh": is_refresh,
+                "handle_httpstatus_list": [404, 410],
                 "target": target or {"sku": sku, "country_code": self.default_country.get("code", "ae")},
             },
         )
 
-    def _build_pdp_html_request(self, base_detail: Dict[str, Any]) -> scrapy.Request:
+    def _build_pdp_html_request(self, base_detail: Dict[str, Any], target: Optional[Dict[str, Any]] = None) -> scrapy.Request:
+        is_refresh = str((target or {}).get("job_type") or "").strip().lower() == "refresh"
         return scrapy.Request(
             url=base_detail["url"],
             callback=self.parse_pdp_html,
@@ -252,9 +257,11 @@ class ProductSpider(scrapy.Spider):
             dont_filter=True,
             meta={
                 "base_detail": base_detail,
+                "target": target or {},
+                "is_refresh": is_refresh,
                 "referer": "https://uae.sharafdg.com/",
                 "dont_retry": True,
-                "handle_httpstatus_list": [403, 429, 503],
+                "handle_httpstatus_list": [403, 404, 410, 429, 503],
             },
         )
 
@@ -441,9 +448,53 @@ class ProductSpider(scrapy.Spider):
             target = targets_by_oid.get(oid, {"country_code": self.default_country.get("code", "ae")})
             yield from self._emit_or_enrich_hit(obj, target)
 
+    def _build_refresh_oos_item(
+        self,
+        target: Dict[str, Any],
+        country: Dict[str, Any],
+        reason: str,
+        url: Optional[str] = None,
+    ) -> ProductDetailItem:
+        raw_attrs: Dict[str, Any] = {
+            "availability_reason": reason,
+            "discount_percent": None,
+        }
+        if target.get("job_id") is not None:
+            raw_attrs["job_id"] = target.get("job_id")
+        if target.get("listing_id") is not None:
+            raw_attrs["listing_id"] = target.get("listing_id")
+        return ProductDetailItem(
+            sku=str(target.get("sku") or "").strip(),
+            url=url or str(target.get("url") or ""),
+            title=str(target.get("title") or target.get("raw_title") or ""),
+            current_price=None,
+            original_price=None,
+            currency=str(country.get("currency") or "AED").upper(),
+            country_code=str(country.get("code") or "ae").lower(),
+            in_stock=False,
+            seller_name=None,
+            express_delivery=False,
+            images=[],
+            specifications={"availability_reason": reason},
+            store_id=country.get("store_id"),
+            category_id=target.get("category_id"),
+            category_name=target.get("category_name"),
+            raw_attributes_json=json.dumps(raw_attrs, ensure_ascii=False),
+            scraped_at_utc=datetime.now(timezone.utc).isoformat(),
+        )
+
     def parse_algolia_sku_query(self, response):
         sku = response.meta.get("sku", "")
         target = response.meta.get("target") or {"sku": sku, "country_code": self.default_country.get("code", "ae")}
+        is_refresh = bool(response.meta.get("is_refresh")) or str(target.get("job_type") or "").strip().lower() == "refresh"
+        c_code = target.get("country_code", self.default_country.get("code", "ae"))
+        country = self.target_countries.get(c_code, self.default_country)
+
+        if response.status in (404, 410):
+            if is_refresh:
+                yield self._build_refresh_oos_item(target, country, f"http_{response.status}")
+            return
+
         try:
             payload = response.json()
             hits = ((payload.get("results") or [{}])[0]).get("hits") or []
@@ -452,7 +503,9 @@ class ProductSpider(scrapy.Spider):
             return
 
         if not hits:
-            self.logger.warning("No Algolia hit found for SKU %s", sku)
+            self.logger.warning("No Algolia hit found for SKU %s (refresh=%s)", sku, is_refresh)
+            if is_refresh:
+                yield self._build_refresh_oos_item(target, country, "api_not_found")
             return
 
         exact = next(
@@ -460,16 +513,37 @@ class ProductSpider(scrapy.Spider):
             None,
         )
         if exact is None:
-            self.logger.warning("Algolia query for SKU %s returned %d non-matching hit(s); skipping", sku, len(hits))
+            self.logger.warning("Algolia query for SKU %s returned %d non-matching hit(s); skipping (refresh=%s)", sku, len(hits), is_refresh)
+            if is_refresh:
+                yield self._build_refresh_oos_item(target, country, "api_not_found")
             return
         yield from self._emit_or_enrich_hit(exact, target)
 
     def parse_pdp_html(self, response):
         base_detail = response.meta["base_detail"]
+        target = response.meta.get("target") or {}
+        is_refresh = bool(response.meta.get("is_refresh")) or str(target.get("job_type") or "").strip().lower() == "refresh"
+        c_code = target.get("country_code") or base_detail.get("country_code") or self.default_country.get("code", "ae")
+        country = self.target_countries.get(c_code, self.default_country)
+
+        if response.status in (404, 410):
+            if self._is_valid_detail(base_detail):
+                yield ProductDetailItem(**base_detail)
+            elif is_refresh:
+                yield self._build_refresh_oos_item(target, country, f"http_{response.status}", url=response.url)
+            return
+
         if response.status != 200:
             self.logger.warning("Non-200 (%d) for 3P PDP %s; falling back to Algolia data", response.status, response.url)
             if self._is_valid_detail(base_detail):
                 yield ProductDetailItem(**base_detail)
+            return
+
+        if "/product/" not in (response.url or "").lower():
+            if self._is_valid_detail(base_detail):
+                yield ProductDetailItem(**base_detail)
+            elif is_refresh:
+                yield self._build_refresh_oos_item(target, country, "soft_404_redirect", url=target.get("url") or response.url)
             return
 
         enriched = enrich_product_detail_from_pdp_html(response.text, base_detail)
